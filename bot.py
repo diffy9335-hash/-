@@ -4,11 +4,12 @@ import time
 import random
 import aiosqlite
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, TelegramObject
 from aiogram.filters import Command, StateFilter, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
+from typing import Callable, Dict, Any, Awaitable
 
 # --- НАСТРОЙКИ ---
 BOT_TOKEN = "8943473900:AAHP8h7kvtWuniy_neA_o-xCEfOiYj9Z9lM"
@@ -129,7 +130,7 @@ def is_admin(username: str):
 
 # --- MIDDLEWARE ДЛЯ ПРОВЕРКИ ПОДПИСКИ ---
 class SubMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
+    async def __call__(self, handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]], event: TelegramObject, data: Dict[str, Any]) -> Any:
         user = data.get('event_from_user')
         if not user: return await handler(event, data)
 
@@ -149,7 +150,7 @@ class SubMiddleware(BaseMiddleware):
                 if member.status in ['left', 'kicked', 'banned']:
                     is_subbed = False
                     break
-            except Exception as e:
+            except Exception:
                 # Если бот не админ в канале, вылетит ошибка, считаем, что подписки нет
                 is_subbed = False
                 break
@@ -159,7 +160,8 @@ class SubMiddleware(BaseMiddleware):
             if isinstance(event, Message):
                 await event.answer(text, reply_markup=get_sub_kb(), parse_mode="Markdown")
             elif isinstance(event, CallbackQuery):
-                await event.message.answer(text, reply_markup=get_sub_kb(), parse_mode="Markdown")
+                if event.message:
+                    await event.message.answer(text, reply_markup=get_sub_kb(), parse_mode="Markdown")
                 await event.answer()
             return # Останавливаем выполнение команды
 
@@ -178,7 +180,6 @@ dp.include_router(router)
 async def cmd_start(message: Message):
     user_id = message.from_user.id
     username = message.from_user.username
-    admin_status = is_admin(username)
     
     args = message.text.split()
     referrer_id = None
@@ -221,11 +222,12 @@ async def process_check_sub(callback: CallbackQuery, bot: Bot):
             break
 
     if is_subbed:
-        await callback.message.delete()
-        await callback.message.answer(
-            "✅ Спасибо за подписку! Доступ к функционалу открыт.", 
-            reply_markup=get_main_kb(is_admin(callback.from_user.username))
-        )
+        if callback.message:
+            await callback.message.delete()
+            await callback.message.answer(
+                "✅ Спасибо за подписку! Доступ к функционалу открыт.", 
+                reply_markup=get_main_kb(is_admin(callback.from_user.username))
+            )
     else:
         await callback.answer("❌ Вы не подписались на все каналы!", show_alert=True)
 
@@ -320,7 +322,12 @@ async def transfer_amount(message: Message, state: FSMContext):
     data = await state.get_data()
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute("SELECT balance FROM users WHERE user_id = ?", (message.from_user.id,)) as cursor:
-            sender_bal = (await cursor.fetchone())[0]
+            user_row = await cursor.fetchone()
+            if not user_row:
+                await state.clear()
+                return await message.answer("❌ Ошибка профиля.")
+            sender_bal = user_row[0]
+            
         if sender_bal < amount:
             await state.clear()
             return await message.answer("❌ Недостаточно средств.")
@@ -387,6 +394,7 @@ async def matches_handler(message: Message):
 
 @router.callback_query(F.data.startswith("bet_"))
 async def process_bet_click(callback: CallbackQuery, state: FSMContext):
+    if not callback.message: return
     _, match_id, choice = callback.data.split("_")
     await state.update_data(match_id=match_id, choice=choice)
     await state.set_state(BetState.waiting_for_amount)
@@ -409,7 +417,12 @@ async def process_bet_amount(message: Message, state: FSMContext):
             
         odds = match_data[1] if choice == 'П1' else match_data[2] if choice == 'Х' else match_data[3]
         async with db.execute("SELECT balance FROM users WHERE user_id = ?", (message.from_user.id,)) as cursor:
-            balance = (await cursor.fetchone())[0]
+            balance_row = await cursor.fetchone()
+            if not balance_row:
+                await state.clear()
+                return await message.answer("❌ Ошибка профиля.")
+            balance = balance_row[0]
+            
         if balance < amount:
             await state.clear()
             return await message.answer(f"❌ Недостаточно средств! Баланс: {balance}")
@@ -511,14 +524,22 @@ async def process_calc_match_id(message: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("finish_"))
 async def process_finish_match_result(callback: CallbackQuery):
     if not is_admin(callback.from_user.username): return
+    if not callback.message: return
     _, match_id, result = callback.data.split("_")
     match_id = int(match_id)
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("UPDATE matches SET status = 'finished', result = ? WHERE id = ?", (result, match_id))
+        
         async with db.execute("SELECT match_name FROM matches WHERE id = ?", (match_id,)) as cursor:
-            match_name = (await cursor.fetchone())[0]
+            match_row = await cursor.fetchone()
+            if not match_row:
+                await callback.answer("Матч не найден в базе данных.", show_alert=True)
+                return
+            match_name = match_row[0]
+            
         async with db.execute("SELECT id, user_id, choice, amount, odds FROM bets WHERE match_id = ? AND status = 'pending'", (match_id,)) as cursor:
             bets = await cursor.fetchall()
+            
         winners_count, total_paid = 0, 0
         for bet_id, user_id, choice, amount, odds in bets:
             if choice == result:
