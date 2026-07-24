@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 import random
+import html
 import aiosqlite
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, TelegramObject
@@ -33,9 +34,10 @@ class AdminState(StatesGroup):
     waiting_for_calc_match = State()
     waiting_for_task_data = State()
     waiting_for_interactive_data = State()
+    waiting_for_finish_inter = State() 
     waiting_for_give_coins_target = State()
     waiting_for_give_coins_amount = State()
-    waiting_for_promocode_data = State() # Для добавления промокода
+    waiting_for_promocode_data = State()
 
 class BetState(StatesGroup):
     waiting_for_amount = State()
@@ -70,9 +72,20 @@ async def init_db():
         await db.execute('''CREATE TABLE IF NOT EXISTS tasks (
                             id INTEGER PRIMARY KEY AUTOINCREMENT, 
                             description TEXT, reward INTEGER)''')
+        
         await db.execute('''CREATE TABLE IF NOT EXISTS interactives (
                             id INTEGER PRIMARY KEY AUTOINCREMENT, 
-                            description TEXT)''')
+                            description TEXT,
+                            options TEXT,
+                            reward INTEGER DEFAULT 0,
+                            status TEXT DEFAULT 'active')''')
+                            
+        await db.execute('''CREATE TABLE IF NOT EXISTS inter_votes (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                            interactive_id INTEGER,
+                            user_id INTEGER,
+                            choice TEXT)''')
+                            
         await db.execute('''CREATE TABLE IF NOT EXISTS promocodes (
                             code TEXT PRIMARY KEY,
                             reward INTEGER,
@@ -82,7 +95,6 @@ async def init_db():
                             code TEXT,
                             PRIMARY KEY (user_id, code))''')
         
-        # Обновление старых таблиц
         try: await db.execute("ALTER TABLE users ADD COLUMN last_bonus REAL DEFAULT 0")
         except: pass
         try: await db.execute("ALTER TABLE matches ADD COLUMN result TEXT DEFAULT NULL")
@@ -90,6 +102,12 @@ async def init_db():
         try: await db.execute("ALTER TABLE bets ADD COLUMN odds REAL DEFAULT 1.0")
         except: pass
         try: await db.execute("ALTER TABLE bets ADD COLUMN status TEXT DEFAULT 'pending'")
+        except: pass
+        try: await db.execute("ALTER TABLE interactives ADD COLUMN options TEXT")
+        except: pass
+        try: await db.execute("ALTER TABLE interactives ADD COLUMN reward INTEGER DEFAULT 0")
+        except: pass
+        try: await db.execute("ALTER TABLE interactives ADD COLUMN status TEXT DEFAULT 'active'")
         except: pass
         await db.commit()
 
@@ -112,7 +130,8 @@ def get_admin_kb():
             [KeyboardButton(text="➕ Добавить матч"), KeyboardButton(text="✅ Рассчитать матч")],
             [KeyboardButton(text="❌ Удалить матч"), KeyboardButton(text="💰 Выдать монеты")],
             [KeyboardButton(text="➕ Добавить задание"), KeyboardButton(text="➕ Интерактив")],
-            [KeyboardButton(text="🎟 Добавить промокод"), KeyboardButton(text="🔙 Выйти из админки")]
+            [KeyboardButton(text="✅ Завершить интерактив"), KeyboardButton(text="🎟 Добавить промокод")],
+            [KeyboardButton(text="🔙 Выйти из админки")]
         ], resize_keyboard=True
     )
 
@@ -134,10 +153,8 @@ class SubMiddleware(BaseMiddleware):
         user = data.get('event_from_user')
         if not user: return await handler(event, data)
 
-        # Пропускаем команду /start, чтобы человек мог зарегистрироваться в БД
         if isinstance(event, Message) and event.text and event.text.startswith('/start'):
             return await handler(event, data)
-        # Пропускаем саму кнопку проверки подписки
         if isinstance(event, CallbackQuery) and event.data == "check_sub":
             return await handler(event, data)
 
@@ -151,7 +168,6 @@ class SubMiddleware(BaseMiddleware):
                     is_subbed = False
                     break
             except Exception:
-                # Если бот не админ в канале, вылетит ошибка, считаем, что подписки нет
                 is_subbed = False
                 break
 
@@ -163,11 +179,10 @@ class SubMiddleware(BaseMiddleware):
                 if event.message:
                     await event.message.answer(text, reply_markup=get_sub_kb(), parse_mode="Markdown")
                 await event.answer()
-            return # Останавливаем выполнение команды
+            return
 
         return await handler(event, data)
 
-# Подключаем Middleware
 router.message.middleware(SubMiddleware())
 router.callback_query.middleware(SubMiddleware())
 dp.include_router(router)
@@ -202,7 +217,6 @@ async def cmd_start(message: Message):
                              (user_id, username, start_balance))
             await db.commit()
     
-    # После регистрации отправляем запрос на подписку
     await message.answer(
         "👋 Добро пожаловать в **BIL RFTL BET**!\n\nДелай ставки на матчи, выполняй задания и зови друзей!\n\n❗ **Важно:** перед началом работы подпишись на каналы ниже:",
         reply_markup=get_sub_kb(), parse_mode="Markdown"
@@ -270,11 +284,13 @@ async def top_10_handler(message: Message):
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute("SELECT username, user_id, balance FROM users ORDER BY balance DESC LIMIT 10") as cursor:
             top_users = await cursor.fetchall()
-    text = "🏆 **Топ 10 богатейших игроков:**\n\n"
+    text = "🏆 <b>Топ 10 богатейших игроков:</b>\n\n"
     for i, (uname, uid, bal) in enumerate(top_users, 1):
-        display_name = f"@{uname}" if uname else f"ID: {uid}"
+        # Экранируем никнеймы, чтобы спецсимволы (<, >) не ломали HTML
+        safe_uname = html.escape(uname) if uname else f"ID: {uid}"
+        display_name = f"@{safe_uname}" if uname else safe_uname
         text += f"{i}. {display_name} — {bal} 💰\n"
-    await message.answer(text, parse_mode="Markdown")
+    await message.answer(text, parse_mode="HTML")
 
 @router.message(F.text == "📝 Мои ставки")
 async def my_bets_handler(message: Message):
@@ -351,7 +367,6 @@ async def process_promo(message: Message, state: FSMContext):
     user_id = message.from_user.id
     
     async with aiosqlite.connect(DB_NAME) as db:
-        # Проверяем, существует ли активный промокод
         async with db.execute("SELECT reward, uses_left FROM promocodes WHERE code = ?", (code,)) as cursor:
             promo = await cursor.fetchone()
             
@@ -361,13 +376,11 @@ async def process_promo(message: Message, state: FSMContext):
             
         reward, uses_left = promo[0], promo[1]
         
-        # Проверяем, использовал ли игрок уже этот промокод
         async with db.execute("SELECT 1 FROM used_promocodes WHERE user_id = ? AND code = ?", (user_id, code)) as cursor:
             if await cursor.fetchone():
                 await state.clear()
                 return await message.answer("❌ Вы уже активировали этот промокод.")
                 
-        # Активация
         await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (reward, user_id))
         await db.execute("UPDATE promocodes SET uses_left = uses_left - 1 WHERE code = ?", (code,))
         await db.execute("INSERT INTO used_promocodes (user_id, code) VALUES (?, ?)", (user_id, code))
@@ -383,6 +396,8 @@ async def matches_handler(message: Message):
         async with db.execute("SELECT id, match_name, odds_1, odds_x, odds_2 FROM matches WHERE status = 'active'") as cursor:
             matches = await cursor.fetchall()
     if not matches: return await message.answer("Пока нет активных матчей.")
+    
+    # Бот выведет все активные матчи по очереди (неважно, 2 их или 15)
     for match in matches:
         match_id, name, o1, ox, o2 = match
         kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -396,6 +411,14 @@ async def matches_handler(message: Message):
 async def process_bet_click(callback: CallbackQuery, state: FSMContext):
     if not callback.message: return
     _, match_id, choice = callback.data.split("_")
+    user_id = callback.from_user.id
+    
+    # Проверка на то, ставил ли юзер уже на этот матч
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT 1 FROM bets WHERE user_id = ? AND match_id = ?", (user_id, int(match_id))) as cursor:
+            if await cursor.fetchone():
+                return await callback.answer("❌ Вы уже делали ставку на этот матч! Разрешена только 1 ставка на 1 матч.", show_alert=True)
+                
     await state.update_data(match_id=match_id, choice=choice)
     await state.set_state(BetState.waiting_for_amount)
     await callback.message.answer(f"Выбран исход: **{choice}**.\nВведите сумму ставки:", parse_mode="Markdown")
@@ -409,6 +432,12 @@ async def process_bet_amount(message: Message, state: FSMContext):
     match_id, choice = data['match_id'], data['choice']
     
     async with aiosqlite.connect(DB_NAME) as db:
+        # Двойная проверка на наличие ставки (от случайного дублирования)
+        async with db.execute("SELECT 1 FROM bets WHERE user_id = ? AND match_id = ?", (message.from_user.id, int(match_id))) as cursor:
+            if await cursor.fetchone():
+                await state.clear()
+                return await message.answer("❌ Вы уже делали ставку на этот матч! Разрешена только 1 ставка на 1 матч.")
+                
         async with db.execute("SELECT status, odds_1, odds_x, odds_2 FROM matches WHERE id = ?", (match_id,)) as cursor:
             match_data = await cursor.fetchone()
         if not match_data or match_data[0] != 'active':
@@ -433,7 +462,7 @@ async def process_bet_amount(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(f"✅ Ставка **{amount}** коинов на **{choice}** (кэф {odds}) принята!", parse_mode="Markdown")
 
-# --- ЗАДАНИЯ И ИНТЕРАКТИВ ---
+# --- ЗАДАНИЯ И ИНТЕРАКТИВ ПОЛЬЗОВАТЕЛЯ ---
 @router.message(F.text == "📋 Задания")
 async def tasks_handler(message: Message):
     async with aiosqlite.connect(DB_NAME) as db:
@@ -447,12 +476,45 @@ async def tasks_handler(message: Message):
 @router.message(F.text == "🏆 Интерактив")
 async def interactive_handler(message: Message):
     async with aiosqlite.connect(DB_NAME) as db:
-        async with db.execute("SELECT description FROM interactives") as cursor:
+        async with db.execute("SELECT id, description, options, reward FROM interactives WHERE status = 'active'") as cursor:
             interactives = await cursor.fetchall()
+            
     if not interactives: return await message.answer("Пока нет активных интерактивов.")
-    text = "🏆 **Доступные интерактивы:**\n\n"
-    for desc in interactives: text += f"🔹 {desc[0]}\n"
-    await message.answer(text, parse_mode="Markdown")
+    
+    for i_id, desc, options_str, reward in interactives:
+        if not options_str: continue 
+        options = [o.strip() for o in options_str.split(',')]
+        
+        kb_buttons = [[InlineKeyboardButton(text=opt, callback_data=f"ivote_{i_id}_{i}")] for i, opt in enumerate(options)]
+        kb = InlineKeyboardMarkup(inline_keyboard=kb_buttons)
+        
+        await message.answer(f"🏆 **{desc}**\n💰 Приз за верный выбор: **{reward} коинов**\n👇 Сделайте ваш выбор:", reply_markup=kb, parse_mode="Markdown")
+
+@router.callback_query(F.data.startswith("ivote_"))
+async def process_inter_vote(callback: CallbackQuery):
+    _, i_id, opt_idx = callback.data.split("_")
+    i_id, opt_idx = int(i_id), int(opt_idx)
+    user_id = callback.from_user.id
+    
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT options, status FROM interactives WHERE id = ?", (i_id,)) as cursor:
+            inter = await cursor.fetchone()
+            
+        if not inter or inter[1] != 'active':
+            return await callback.answer("❌ Интерактив уже недоступен или завершен.", show_alert=True)
+            
+        async with db.execute("SELECT 1 FROM inter_votes WHERE interactive_id = ? AND user_id = ?", (i_id, user_id)) as cursor:
+            if await cursor.fetchone():
+                return await callback.answer("❌ Вы уже сделали свой выбор в этом интерактиве!", show_alert=True)
+                
+        options = [o.strip() for o in inter[0].split(',')]
+        if opt_idx >= len(options): return await callback.answer("Ошибка вариантов.", show_alert=True)
+        
+        choice = options[opt_idx]
+        await db.execute("INSERT INTO inter_votes (interactive_id, user_id, choice) VALUES (?, ?, ?)", (i_id, user_id, choice))
+        await db.commit()
+        
+    await callback.answer(f"✅ Ваш выбор «{choice}» принят!", show_alert=True)
 
 # ==========================================
 #               БЛОК АДМИНА
@@ -468,12 +530,116 @@ async def exit_admin(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("Выход выполнен.", reply_markup=get_main_kb(is_admin(message.from_user.username)))
 
+# --- ДОБАВЛЕНИЕ И ЗАВЕРШЕНИЕ ИНТЕРАКТИВА ---
+@router.message(F.text == "➕ Интерактив")
+async def admin_add_inter_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.username): return
+    await state.set_state(AdminState.waiting_for_interactive_data)
+    await message.answer(
+        "Введите данные интерактива в формате:\n`Описание | Вариант 1, Вариант 2, Вариант 3 | Приз`\n\n"
+        "Пример:\n`Кто забьет первым? | Реал, Челси, Никто | 500`", 
+        parse_mode="Markdown", reply_markup=get_admin_kb()
+    )
+
+@router.message(AdminState.waiting_for_interactive_data)
+async def process_add_inter(message: Message, state: FSMContext):
+    try:
+        parts = message.text.split("|")
+        desc = parts[0].strip()
+        options = parts[1].strip()
+        reward = int(parts[2].strip())
+        
+        async with aiosqlite.connect(DB_NAME) as db:
+            await db.execute("INSERT INTO interactives (description, options, reward) VALUES (?, ?, ?)", (desc, options, reward))
+            await db.commit()
+        await state.clear()
+        await message.answer(f"✅ Интерактив успешно добавлен!\nВопрос: {desc}\nВарианты: {options}\nПриз: {reward} 💰", reply_markup=get_admin_kb())
+    except Exception:
+        await message.answer("❌ Ошибка формата. Попробуй еще раз точно по шаблону.", reply_markup=get_admin_kb())
+
+@router.message(F.text == "✅ Завершить интерактив")
+async def admin_finish_inter_start(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.username): return
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT id, description, options FROM interactives WHERE status = 'active'") as cursor:
+            inters = await cursor.fetchall()
+            
+    if not inters:
+        return await message.answer("Нет активных интерактивов для завершения.", reply_markup=get_admin_kb())
+        
+    text = "Отправьте **ID** интерактива для завершения и определения победителя:\n\n"
+    for i_id, desc, opts in inters:
+        text += f"ID: `{i_id}` | {desc}\n"
+        
+    await state.set_state(AdminState.waiting_for_finish_inter)
+    await message.answer(text, parse_mode="Markdown", reply_markup=get_admin_kb())
+
+@router.message(AdminState.waiting_for_finish_inter)
+async def admin_finish_inter_process(message: Message, state: FSMContext):
+    if not message.text.isdigit(): return await message.answer("❌ Отправьте число (ID интерактива).")
+    i_id = int(message.text)
+    
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT description, options, reward FROM interactives WHERE id = ? AND status = 'active'", (i_id,)) as cursor:
+            inter = await cursor.fetchone()
+            
+    if not inter: return await message.answer("❌ Интерактив не найден или уже завершен.", reply_markup=get_admin_kb())
+    
+    desc, options_str, reward = inter
+    options = [o.strip() for o in options_str.split(',')]
+    
+    kb_buttons = [[InlineKeyboardButton(text=f"Победил: {opt}", callback_data=f"iwin_{i_id}_{i}")] for i, opt in enumerate(options)]
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_buttons)
+    
+    await state.clear()
+    await message.answer(f"Завершение интерактива: **{desc}**\nПриз: {reward} 💰\n\n**Какой вариант оказался верным?**", reply_markup=kb, parse_mode="Markdown")
+
+@router.callback_query(F.data.startswith("iwin_"))
+async def process_inter_winner(callback: CallbackQuery):
+    if not is_admin(callback.from_user.username): return
+    _, i_id, opt_idx = callback.data.split("_")
+    i_id, opt_idx = int(i_id), int(opt_idx)
+    
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT description, options, reward FROM interactives WHERE id = ?", (i_id,)) as cursor:
+            inter = await cursor.fetchone()
+            
+        if not inter: return await callback.answer("Ошибка, интерактив не найден.", show_alert=True)
+        
+        desc, options_str, reward = inter
+        options = [o.strip() for o in options_str.split(',')]
+        winner_choice = options[opt_idx]
+        
+        await db.execute("UPDATE interactives SET status = 'finished' WHERE id = ?", (i_id,))
+        
+        async with db.execute("SELECT user_id FROM inter_votes WHERE interactive_id = ? AND choice = ?", (i_id, winner_choice)) as cursor:
+            winners = await cursor.fetchall()
+            
+        winners_count = 0
+        for (u_id,) in winners:
+            await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (reward, u_id))
+            winners_count += 1
+            try: await bot.send_message(u_id, f"🎉 **Интерактив завершен!**\nВопрос: {desc}\nВерный ответ: **{winner_choice}**\n\nВы угадали и получаете **{reward} коинов**!", parse_mode="Markdown")
+            except: pass
+            
+        async with db.execute("SELECT user_id FROM inter_votes WHERE interactive_id = ? AND choice != ?", (i_id, winner_choice)) as cursor:
+            losers = await cursor.fetchall()
+            
+        for (u_id,) in losers:
+            try: await bot.send_message(u_id, f"❌ **Интерактив завершен**\nВопрос: {desc}\nВерный ответ: **{winner_choice}**\n\nУвы, ваш вариант не сыграл.", parse_mode="Markdown")
+            except: pass
+            
+        await db.commit()
+        
+    await callback.message.edit_text(f"✅ Интерактив успешно завершен!\nПобедивший вариант: **{winner_choice}**\nКоличество угадавших: {winners_count} (выплачено {winners_count * reward} 💰)", parse_mode="Markdown")
+    await callback.message.answer("Возврат в меню админа:", reply_markup=get_admin_kb())
+
 # --- ДОБАВЛЕНИЕ ПРОМОКОДА ---
 @router.message(F.text == "🎟 Добавить промокод")
 async def admin_add_promo_start(message: Message, state: FSMContext):
     if not is_admin(message.from_user.username): return
     await state.set_state(AdminState.waiting_for_promocode_data)
-    await message.answer("Введите данные промокода в формате:\n`КОД | НАГРАДА | КОЛИЧЕСТВО АКТИВАЦИЙ`\n\nПример: `FREE500 | 500 | 100`\n*(Даст 500 монет первым 100 людям)*", parse_mode="Markdown")
+    await message.answer("Введите данные промокода в формате:\n`КОД | НАГРАДА | КОЛИЧЕСТВО АКТИВАЦИЙ`\n\nПример: `FREE500 | 500 | 100`\n*(Даст 500 монет первым 100 людям)*", parse_mode="Markdown", reply_markup=get_admin_kb())
 
 @router.message(AdminState.waiting_for_promocode_data)
 async def admin_add_promo_process(message: Message, state: FSMContext):
@@ -488,9 +654,9 @@ async def admin_add_promo_process(message: Message, state: FSMContext):
             await db.commit()
             
         await state.clear()
-        await message.answer(f"✅ Промокод **{code}** успешно добавлен!\nНаграда: {reward} 💰\nЛимит: {uses} чел.", parse_mode="Markdown")
+        await message.answer(f"✅ Промокод **{code}** успешно добавлен!\nНаграда: {reward} 💰\nЛимит: {uses} чел.", parse_mode="Markdown", reply_markup=get_admin_kb())
     except Exception:
-        await message.answer("❌ Ошибка формата. Попробуй еще раз.")
+        await message.answer("❌ Ошибка формата. Попробуй еще раз.", reply_markup=get_admin_kb())
 
 # --- РАСЧЕТ МАТЧА ---
 @router.message(F.text == "✅ Рассчитать матч")
@@ -499,11 +665,11 @@ async def admin_calc_match_start(message: Message, state: FSMContext):
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute("SELECT id, match_name FROM matches WHERE status = 'active'") as cursor:
             matches = await cursor.fetchall()
-    if not matches: return await message.answer("Нет активных матчей для расчета.")
+    if not matches: return await message.answer("Нет активных матчей для расчета.", reply_markup=get_admin_kb())
     text = "Отправьте ID матча:\n\n"
     for m_id, name in matches: text += f"ID: `{m_id}` | {name}\n"
     await state.set_state(AdminState.waiting_for_calc_match)
-    await message.answer(text, parse_mode="Markdown")
+    await message.answer(text, parse_mode="Markdown", reply_markup=get_admin_kb())
 
 @router.message(AdminState.waiting_for_calc_match)
 async def process_calc_match_id(message: Message, state: FSMContext):
@@ -512,7 +678,7 @@ async def process_calc_match_id(message: Message, state: FSMContext):
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute("SELECT match_name FROM matches WHERE id = ? AND status = 'active'", (match_id,)) as cursor:
             match_data = await cursor.fetchone()
-    if not match_data: return await message.answer("❌ Матч не найден или уже завершен.")
+    if not match_data: return await message.answer("❌ Матч не найден или уже завершен.", reply_markup=get_admin_kb())
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Победила Команда 1 (П1)", callback_data=f"finish_{match_id}_П1")],
         [InlineKeyboardButton(text="Ничья (Х)", callback_data=f"finish_{match_id}_Х")],
@@ -556,13 +722,14 @@ async def process_finish_match_result(callback: CallbackQuery):
                 except: pass
         await db.commit()
     await callback.message.edit_text(f"✅ Матч **{match_name}** рассчитан. Результат: {result}.\nПобедителей: {winners_count} (выплачено {total_paid} 💰)", parse_mode="Markdown")
+    await callback.message.answer("Возврат в меню админа:", reply_markup=get_admin_kb())
 
 # --- ПРОЧИЕ АДМИН-ФУНКЦИИ ---
 @router.message(F.text == "💰 Выдать монеты")
 async def admin_give_coins(message: Message, state: FSMContext):
     if not is_admin(message.from_user.username): return
     await state.set_state(AdminState.waiting_for_give_coins_target)
-    await message.answer("Введите ID или Username (@username) игрока:")
+    await message.answer("Введите ID или Username (@username) игрока:", reply_markup=get_admin_kb())
 
 @router.message(AdminState.waiting_for_give_coins_target)
 async def process_give_coins_target(message: Message, state: FSMContext):
@@ -572,7 +739,7 @@ async def process_give_coins_target(message: Message, state: FSMContext):
         user = await cursor.fetchone()
         if not user:
             await state.clear()
-            return await message.answer("❌ Игрок не найден.")
+            return await message.answer("❌ Игрок не найден.", reply_markup=get_admin_kb())
         await state.update_data(target_id=user[0])
         await state.set_state(AdminState.waiting_for_give_coins_amount)
         await message.answer("Введите сумму коинов:")
@@ -580,19 +747,19 @@ async def process_give_coins_target(message: Message, state: FSMContext):
 @router.message(AdminState.waiting_for_give_coins_amount)
 async def process_give_coins_amount(message: Message, state: FSMContext):
     try: amount = int(message.text)
-    except: return await message.answer("❌ Введите число!")
+    except: return await message.answer("❌ Введите число!", reply_markup=get_admin_kb())
     data = await state.get_data()
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, data['target_id']))
         await db.commit()
     await state.clear()
-    await message.answer(f"✅ Баланс успешно изменен.")
+    await message.answer(f"✅ Баланс успешно изменен.", reply_markup=get_admin_kb())
 
 @router.message(F.text == "➕ Добавить матч")
 async def admin_add_match(message: Message, state: FSMContext):
     if not is_admin(message.from_user.username): return
     await state.set_state(AdminState.waiting_for_match_data)
-    await message.answer("Формат:\n`Челси - Арсенал | 2.1 3.2 2.8`", parse_mode="Markdown")
+    await message.answer("Формат:\n`Челси - Арсенал | 2.1 3.2 2.8`", parse_mode="Markdown", reply_markup=get_admin_kb())
 
 @router.message(AdminState.waiting_for_match_data)
 async def process_add_match(message: Message, state: FSMContext):
@@ -604,8 +771,8 @@ async def process_add_match(message: Message, state: FSMContext):
             await db.execute("INSERT INTO matches (match_name, odds_1, odds_x, odds_2) VALUES (?, ?, ?, ?)", (name, o1, ox, o2))
             await db.commit()
         await state.clear()
-        await message.answer(f"✅ Матч **{name}** добавлен!", parse_mode="Markdown")
-    except: await message.answer("❌ Ошибка формата.")
+        await message.answer(f"✅ Матч **{name}** добавлен!", parse_mode="Markdown", reply_markup=get_admin_kb())
+    except: await message.answer("❌ Ошибка формата.", reply_markup=get_admin_kb())
 
 @router.message(F.text == "❌ Удалить матч")
 async def admin_delete_match(message: Message, state: FSMContext):
@@ -613,27 +780,27 @@ async def admin_delete_match(message: Message, state: FSMContext):
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute("SELECT id, match_name FROM matches WHERE status = 'active'") as cursor:
             matches = await cursor.fetchall()
-    if not matches: return await message.answer("Нет активных матчей.")
+    if not matches: return await message.answer("Нет активных матчей.", reply_markup=get_admin_kb())
     text = "Введите ID матча для отмены:\n"
     for m_id, name in matches: text += f"ID: {m_id} | {name}\n"
     await state.set_state(AdminState.waiting_for_delete_match)
-    await message.answer(text)
+    await message.answer(text, reply_markup=get_admin_kb())
 
 @router.message(AdminState.waiting_for_delete_match)
 async def process_delete_match(message: Message, state: FSMContext):
-    if not message.text.isdigit(): return await message.answer("Нужно число.")
+    if not message.text.isdigit(): return await message.answer("Нужно число.", reply_markup=get_admin_kb())
     match_id = int(message.text)
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("UPDATE matches SET status = 'cancelled' WHERE id = ?", (match_id,))
         await db.commit()
     await state.clear()
-    await message.answer("✅ Матч отменен и убран из линии.")
+    await message.answer("✅ Матч отменен и убран из линии.", reply_markup=get_admin_kb())
 
 @router.message(F.text == "➕ Добавить задание")
 async def admin_add_task(message: Message, state: FSMContext):
     if not is_admin(message.from_user.username): return
     await state.set_state(AdminState.waiting_for_task_data)
-    await message.answer("Формат:\n`Описание | Награда`", parse_mode="Markdown")
+    await message.answer("Формат:\n`Описание | Награда`", parse_mode="Markdown", reply_markup=get_admin_kb())
 
 @router.message(AdminState.waiting_for_task_data)
 async def process_add_task(message: Message, state: FSMContext):
@@ -643,28 +810,14 @@ async def process_add_task(message: Message, state: FSMContext):
             await db.execute("INSERT INTO tasks (description, reward) VALUES (?, ?)", (desc.strip(), int(rew.strip())))
             await db.commit()
         await state.clear()
-        await message.answer("✅ Задание добавлено!")
-    except: await message.answer("❌ Ошибка.")
-
-@router.message(F.text == "➕ Интерактив")
-async def admin_add_inter(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.username): return
-    await state.set_state(AdminState.waiting_for_interactive_data)
-    await message.answer("Описание интерактива:")
-
-@router.message(AdminState.waiting_for_interactive_data)
-async def process_add_inter(message: Message, state: FSMContext):
-    async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute("INSERT INTO interactives (description) VALUES (?)", (message.text,))
-        await db.commit()
-    await state.clear()
-    await message.answer("✅ Интерактив добавлен!")
+        await message.answer("✅ Задание добавлено!", reply_markup=get_admin_kb())
+    except: await message.answer("❌ Ошибка.", reply_markup=get_admin_kb())
 
 # --- ЗАПУСК БОТА ---
 async def main():
     logging.basicConfig(level=logging.INFO)
     await init_db()
-    print("Бот запущен! Подписка и промокоды активны.")
+    print("Бот запущен! Все баги пофикшены.")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
